@@ -1,0 +1,92 @@
+name: Build Kwilm Klipper (Windows VST3)
+
+on:
+  push:
+    branches: ['**']
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+# Cancel an older run of the same branch when you push again.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  # Quick offline checks of the DSP engine (no JUCE needed, runs in seconds).
+  test-dsp:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out the code
+        uses: actions/checkout@v5
+
+      - name: Build and run the DSP tests
+        run: |
+          g++ -std=c++17 -O2 -ISource tests/dsp_test.cpp -o dsp_test
+          ./dsp_test
+
+  build-windows:
+    # Pinned to windows-2022 because windows-latest moved to Visual Studio 2026 in June 2026,
+    # which no longer has the "Visual Studio 17 2022" generator.
+    runs-on: windows-2022
+    permissions:
+      contents: write   # needed to publish the zip on the Releases page
+    env:
+      GH_TOKEN: ${{ github.token }}
+      VST3_DIR: build/KwilmKlipper_artefacts/Release/VST3
+      ZIP_NAME: Kwilm-Klipper-VST3-Windows.zip
+    steps:
+      - name: Check out the code
+        uses: actions/checkout@v5
+
+      - name: Configure (CMake + Visual Studio 17 2022, downloads JUCE)
+        run: cmake -S . -B build -G "Visual Studio 17 2022" -A x64
+
+      - name: Build the VST3
+        run: cmake --build build --config Release --parallel
+
+      - name: Verify the plugin was built
+        shell: pwsh
+        run: |
+          $dll = "$env:VST3_DIR/Kwilm Klipper.vst3/Contents/x86_64-win/Kwilm Klipper.vst3"
+          Get-ChildItem -Recurse $env:VST3_DIR | Select-Object FullName, Length
+          if (-not (Test-Path $dll)) { throw "Plugin binary not found at: $dll" }
+          Write-Host ("Plugin binary OK: {0:N0} bytes" -f (Get-Item $dll).Length)
+
+      # Turn the built plugin into a real zip: Kwilm-Klipper-VST3-Windows.zip
+      # (inside it: the "Kwilm Klipper.vst3" folder, ready to copy to the VST3 folder)
+      - name: Zip the plugin
+        shell: pwsh
+        run: |
+          Compress-Archive -Path "$env:VST3_DIR/Kwilm Klipper.vst3" -DestinationPath $env:ZIP_NAME -Force
+          Get-Item $env:ZIP_NAME | Select-Object Name, Length
+
+      # Download from the run page: Actions -> the run -> Artifacts
+      - name: Upload the plugin as a build artifact (GitHub zips it for you)
+        uses: actions/upload-artifact@v4
+        with:
+          name: Kwilm-Klipper-VST3-Windows
+          path: ${{ env.VST3_DIR }}
+          if-no-files-found: error
+          retention-days: 30
+
+      # Download from the repo's Releases page (one click, no nested zip).
+      # Every push to main/master refreshes a release called "latest".
+      - name: Publish zip to the "latest" release
+        if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master')
+        shell: pwsh
+        run: |
+          gh release delete latest --yes --cleanup-tag --repo $env:GITHUB_REPOSITORY 2>$null
+          $global:LASTEXITCODE = 0
+          gh release create latest $env:ZIP_NAME --repo $env:GITHUB_REPOSITORY --target $env:GITHUB_SHA `
+            --prerelease --title "Latest build" `
+            --notes "Automatic build of commit $env:GITHUB_SHA. Unzip and copy the 'Kwilm Klipper.vst3' folder to C:\Program Files\Common Files\VST3."
+
+      # Pushing a tag like v1.0.1 makes a permanent numbered release.
+      - name: Publish zip to a versioned release
+        if: github.ref_type == 'tag' && startsWith(github.ref_name, 'v')
+        shell: pwsh
+        run: gh release create $env:GITHUB_REF_NAME $env:ZIP_NAME --repo $env:GITHUB_REPOSITORY --generate-notes
